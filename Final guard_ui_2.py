@@ -1,3 +1,4 @@
+
                                                                                                                                                                                                                     # guard_ui_2.py
 # Simplified and robust Guard Control Center
 
@@ -8,7 +9,7 @@ import tkinter as tk
 import platform
 from tkinter import ttk
 from tkinter import messagebox
-from tkinter import simpledialog
+from tkinter import simpledialog    
 import os
 from collections import defaultdict, deque
 import datetime
@@ -4595,13 +4596,14 @@ class GuardMainControl:
         )
         self.cancel_button.pack(side=tk.LEFT, padx=(2, 2), fill=tk.X, expand=True)
         
-        # Deny button - slightly bigger size
+        # Deny button - DISABLED by default, will be enabled when student taps RFID
         self.deny_button = tk.Button(
             buttons_frame,
             text="DENIED",
             font=('Arial', 11, 'bold'),  # Slightly bigger font
             bg='#dc2626',
             fg='white',
+            disabledforeground='#9ca3af',  # Gray text when disabled
             relief='raised',
             bd=2,  # Thicker border
             padx=10,  # Slightly bigger padding
@@ -4609,9 +4611,19 @@ class GuardMainControl:
             cursor='hand2',
             activebackground='#b91c1c',
             activeforeground='white',
-            command=self.handle_interface_deny
+            command=self.handle_interface_deny,
+            state=tk.DISABLED  # CRITICAL: Disabled by default - enabled when student taps RFID
         )
         self.deny_button.pack(side=tk.LEFT, padx=(2, 0), fill=tk.X, expand=True)
+        
+        # CRITICAL: Also bind click event directly to ensure it works even if command fails
+        # But only bind when button is enabled (will be re-bound when enabled)
+        self.deny_button.bind('<Button-1>', lambda e: self.handle_interface_deny() if self.deny_button.cget('state') == 'normal' else None)
+        self.deny_button.bind('<ButtonRelease-1>', lambda e: self.handle_interface_deny() if self.deny_button.cget('state') == 'normal' else None)
+        
+        # Verify button is disabled by default
+        print(f"✅ DENIED button created and DISABLED by default - state: {self.deny_button.cget('state')}")
+        print(f"✅ DENIED button will be enabled when student taps RFID")
         
         # Instructions
         instructions_label = tk.Label(
@@ -11737,6 +11749,15 @@ class GuardMainControl:
                 del self.active_session_violations[rfid]
                 print(f"✅ Cleared active_session_violations for RFID {rfid} to allow main screen clear")
             
+            # CRITICAL: Keep DENIED button enabled after entry is recorded
+            # Guard may need to deny/hold student even after entry is recorded
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    self.deny_button.config(state=tk.NORMAL)
+                    print(f"✅ DENIED button remains enabled after entry recorded - guard can still deny/hold student")
+                except Exception as e:
+                    print(f"⚠️ WARNING: Could not enable DENIED button after entry: {e}")
+            
             # CRITICAL: Schedule main screen clear timer after entry is recorded
             # This ensures the student information disappears after 10 seconds
             # Clear any existing timer first to avoid conflicts
@@ -12583,11 +12604,10 @@ class GuardMainControl:
                 print("⚠️ No model path resolved; aborting external detection")
                 return False
 
-            # Stop guard preview to free the camera before starting external detection
-            try:
-                self.stop_guard_camera_feed()
-            except Exception as e:
-                print(f"⚠️ Error stopping guard camera feed: {e}")
+            # CRITICAL: Do NOT stop display camera - it should continue running
+            # We will create a separate camera instance for detection
+            # Display camera continues showing clean video in Live Camera Feed
+            print("🔍 Display camera will continue running - creating separate detection camera instance")
 
             # Stop any ongoing external stream and wait for it to finish
             try:
@@ -12624,9 +12644,28 @@ class GuardMainControl:
             self._permanently_checked_requirements = set()
             self.requirements_hide_scheduled = False  # Reset flag for new detection
             
-            # CRITICAL: Reset uniform_detection_complete flag for new RFID tap
-            # This allows requirements section to show again for new student
+            # CRITICAL: Reset all detection flags for new RFID tap
+            # This ensures new student starts fresh detection
             self.uniform_detection_complete = False
+            self.detection_active = False  # Reset detection active flag
+            
+            # CRITICAL: Keep DENIED button enabled for new student
+            # It will be explicitly enabled when detection starts, but ensure it's not disabled
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    self.deny_button.config(state=tk.NORMAL)
+                    print(f"✅ DENIED button enabled for new student - guard can deny at any time")
+                except Exception as e:
+                    print(f"⚠️ WARNING: Could not enable DENIED button for new student: {e}")
+            
+            # CRITICAL: Clear any previous student's complete uniform entry flag
+            # This ensures new student is treated as fresh entry, not continuation
+            if hasattr(self, 'complete_uniform_entry_flags'):
+                # Clear flags for any previous RFID to ensure clean start
+                previous_rfid = getattr(self, 'current_rfid_for_timer', None)
+                if previous_rfid and previous_rfid in self.complete_uniform_entry_flags:
+                    print(f"🔍 Clearing previous student's complete uniform flag: {previous_rfid}")
+                    # Don't delete, just note that new student is starting
             
             # CRITICAL: Cancel any pending main screen clear timer for previous student
             # This ensures the new student's info is shown immediately
@@ -12639,7 +12678,7 @@ class GuardMainControl:
                 self.main_screen_clear_timer = None
             
             # CRITICAL: Immediately update main screen to show DETECTING status for new student
-            # This prevents showing previous student's "complete uniform" status
+            # This prevents showing previous student's "complete uniform" or "ENTRY" status
             try:
                 from datetime import datetime
                 current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -12649,6 +12688,7 @@ class GuardMainControl:
                 if not student_number or (current_rfid and str(student_number).strip() == str(current_rfid).strip()):
                     student_number = 'Student Number Not Found'
                 
+                # CRITICAL: Force status to DETECTING for new student (override any previous status)
                 person_info = {
                     'id': student_number,
                     'student_id': student_number,
@@ -12659,10 +12699,12 @@ class GuardMainControl:
                     'course': student_info.get('course', 'Unknown'),
                     'gender': student_info.get('gender', 'Unknown'),
                     'timestamp': current_time,
-                    'status': 'DETECTING',  # Show DETECTING status for new student
+                    'status': 'DETECTING',  # Force DETECTING status for new student
+                    'action': 'DETECTING',  # Force action to DETECTING
                 }
                 self.update_main_screen_with_person(person_info)
                 print(f"✅ Main screen updated with DETECTING status for new student: {student_info.get('name', 'Unknown')}")
+                print(f"🔍 Previous student status cleared - new student starting fresh detection")
             except Exception as e:
                 print(f"⚠️ Error updating main screen for new student: {e}")
             
@@ -12676,6 +12718,41 @@ class GuardMainControl:
             
             # Mark detection as active
             self.detection_active = True
+            
+            # CRITICAL: Ensure DENIED button is enabled and clickable during detection
+            # Force enable it explicitly to prevent any timing issues
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    # Force state to NORMAL and ensure command is set
+                    self.deny_button.config(state=tk.NORMAL, command=self.handle_interface_deny)
+                    
+                    # CRITICAL: Re-bind click events to ensure they work
+                    try:
+                        self.deny_button.unbind('<Button-1>')
+                        self.deny_button.unbind('<ButtonRelease-1>')
+                    except:
+                        pass
+                    self.deny_button.bind('<Button-1>', lambda e: self.handle_interface_deny())
+                    self.deny_button.bind('<ButtonRelease-1>', lambda e: self.handle_interface_deny())
+                    
+                    # Verify it's actually enabled
+                    current_state = self.deny_button.cget('state')
+                    if current_state != 'normal':
+                        print(f"⚠️ WARNING: DENIED button state is {current_state}, forcing to NORMAL")
+                        self.deny_button.config(state=tk.NORMAL)
+                    
+                    # Verify command and bindings
+                    current_command = str(self.deny_button.cget('command'))
+                    print(f"✅ DENIED button verified enabled during detection - state: {self.deny_button.cget('state')}, command: {current_command}")
+                    print(f"✅ DENIED button click events re-bound - should be clickable now")
+                    
+                    # CRITICAL: Start periodic check to ensure button stays enabled during detection
+                    # This catches any code that might disable it
+                    self._ensure_denied_button_enabled_during_detection()
+                except Exception as e:
+                    print(f"⚠️ WARNING: Could not ensure DENIED button is enabled: {e}")
+                    import traceback
+                    traceback.print_exc()
             
             # Note: current_rfid_for_timer should already be set by handle_permanent_student_timein
             # current_student_info_for_timer will be set in _run_stream
@@ -12864,16 +12941,60 @@ class GuardMainControl:
                     self.uniform_detection_timer_thread.start()
                     print(f"⏱️ 15-second uniform detection timer started")
                     
-                    print(f"🎥 External detection streaming to UI using model: {model_path}")
-                    # Stream frames into the UI live feed
+                    print(f"🎥 Starting invisible detection using model: {model_path}")
+                    print(f"🔍 Detection runs on display camera frames - completely invisible, only updates checkboxes")
+                    
+                    # Load YOLO model once
                     try:
-                        camera_mod.run_detection_stream(
-                            model_path,
-                            frame_callback=None,
-                            detected_callback=self.update_detected_classes_list,
+                        from ultralytics import YOLO
+                        detection_model = YOLO(model_path)
+                        print(f"✅ Detection model loaded: {model_path}")
+                    except Exception as e:
+                        print(f"❌ Failed to load detection model: {e}")
+                        raise
+                    
+                    # Create frame source function that gets frames from display camera
+                    def get_frame_from_display_camera():
+                        """Get frame from display camera for detection"""
+                        if hasattr(self, 'display_camera_cap') and self.display_camera_cap:
+                            try:
+                                return self.display_camera_cap.read()
+                            except Exception:
+                                return False, None
+                        return False, None
+                    
+                    # CRITICAL: Ensure DENIED button is enabled before starting detection loop
+                    # This ensures it's clickable throughout the entire detection process
+                    if hasattr(self, 'deny_button') and self.deny_button:
+                        try:
+                            self.deny_button.config(state=tk.NORMAL, command=self.handle_interface_deny)
+                            
+                            # CRITICAL: Re-bind click events to ensure they work
+                            try:
+                                self.deny_button.unbind('<Button-1>')
+                                self.deny_button.unbind('<ButtonRelease-1>')
+                            except:
+                                pass
+                            self.deny_button.bind('<Button-1>', lambda e: self.handle_interface_deny())
+                            self.deny_button.bind('<ButtonRelease-1>', lambda e: self.handle_interface_deny())
+                            
+                            print(f"✅ DENIED button enabled before detection loop starts - state: {self.deny_button.cget('state')}")
+                            print(f"✅ DENIED button click events re-bound before detection loop")
+                        except Exception as e:
+                            print(f"⚠️ WARNING: Could not enable DENIED button before detection loop: {e}")
+                            import traceback
+                            traceback.print_exc()
+                    
+                    # Run detection on frames from display camera (shares camera, doesn't open second instance)
+                    try:
+                        camera_mod.run_detection_on_frames(
+                            detection_model,
+                            get_frame_from_display_camera,
                             stop_event=self.external_detection_stop_event,
                             conf=0.35,
+                            detected_callback=self.update_detected_classes_list,
                         )
+                        print(f"✅ Detection stream completed")
                     except Exception as stream_error:
                         print(f"❌ Error in detection stream: {stream_error}")
                         import traceback
@@ -12889,21 +13010,30 @@ class GuardMainControl:
                     # NOTE: DO NOT clear current_student_info_for_timer or current_rfid_for_timer here
                     # as the timer thread may still need them. They will be cleared after timeout handler completes.
                     self.uniform_detection_timer_start = None
-                    self.uniform_detection_complete = False
+                    # Don't set uniform_detection_complete to False here - let timeout handler manage it
                     # Keep current_student_info_for_timer and current_rfid_for_timer until timeout completes
                     
-                    # After it exits, keep UI in standby view
-                    try:
-                        self.initialize_guard_camera_feed()
-                        # Keep requirements section visible - only hide when gate control button is clicked
-                        # Don't hide when detection stops - requirements stay visible until guard clicks a button
-                        # if not self.requirements_hide_scheduled:
-                        #     self.hide_requirements_section()
-                        # else:
-                        #     # Reset flag after scheduled hide completes
-                        #     self.root.after(5100, lambda: setattr(self, 'requirements_hide_scheduled', False))
-                    except Exception:
-                        pass
+                    # Mark detection as inactive when stream completes
+                    # But only if timeout hasn't already handled it
+                    if hasattr(self, 'uniform_detection_timer_thread') and self.uniform_detection_timer_thread and self.uniform_detection_timer_thread.is_alive():
+                        # Timer thread is still running, it will handle the status
+                        print("⏱️ Detection stream ended - timer thread will handle completion")
+                    else:
+                        # Timer already completed, just mark detection as inactive
+                        self.detection_active = False
+                        print("✅ Detection stream ended - detection_active set to False")
+                    
+                    # Display camera continues running - no need to restart
+                    # Detection camera has stopped, display camera was never stopped
+                    print("✅ Detection stopped - display camera continues running")
+                    
+                    # Keep requirements section visible - only hide when gate control button is clicked
+                    # Don't hide when detection stops - requirements stay visible until guard clicks a button
+                    # if not self.requirements_hide_scheduled:
+                    #     self.hide_requirements_section()
+                    # else:
+                    #     # Reset flag after scheduled hide completes
+                    #     self.root.after(5100, lambda: setattr(self, 'requirements_hide_scheduled', False))
 
             # Start detection stream in a tracked thread
             self.external_detection_stream_thread = threading.Thread(target=_run_stream, daemon=True)
@@ -14822,7 +14952,22 @@ class GuardMainControl:
         Accepts either a list of dicts with keys 'class_name' and 'confidence',
         or a list of strings.
         """
+        # CRITICAL: Stop processing if uniform detection is already complete
+        # This prevents continuous detection logging after complete uniform is detected
+        if getattr(self, 'uniform_detection_complete', False):
+            return  # Exit immediately - no more detection processing needed
+        
+        # CRITICAL: Stop processing if detection is not active
+        # This prevents processing detections for previous students
+        if not getattr(self, 'detection_active', False):
+            return  # Exit immediately - detection not active for current student
         try:
+            # DEBUG: Log what we receive
+            if detected_classes:
+                print(f"🔍 DEBUG: Received {len(detected_classes)} detection(s): {detected_classes[:3]}...")
+            else:
+                print(f"🔍 DEBUG: No detections received (empty list)")
+            
             # Normalize names in the worker thread first
             names = []
             for item in (detected_classes or []):
@@ -14836,6 +14981,10 @@ class GuardMainControl:
                             names.append(name)
                 else:
                     names.append(str(item))
+            
+            # DEBUG: Log normalized names
+            if names:
+                print(f"🔍 DEBUG: Normalized detection names: {names}")
 
             # Save latest non-empty detection set with timestamp
             try:
@@ -14978,11 +15127,12 @@ class GuardMainControl:
         except Exception as e:
             print(f"⚠️ Error updating requirements student info: {e}")
     
-    def show_requirements_section(self, student_info=None):
+    def show_requirements_section(self, student_info=None, force_show=False):
         """Show the uniform requirements section when student ID is tapped."""
         try:
             # Don't show requirements if uniform detection is complete (entry already recorded)
-            if hasattr(self, 'uniform_detection_complete') and self.uniform_detection_complete:
+            # UNLESS force_show is True (e.g., when DENIED is clicked to review violations)
+            if hasattr(self, 'uniform_detection_complete') and self.uniform_detection_complete and not force_show:
                 print("⚠️ Skipping show_requirements_section - uniform detection complete, entry already recorded")
                 return
             
@@ -15342,6 +15492,47 @@ class GuardMainControl:
         except Exception:
             pass
 
+    def _ensure_denied_button_enabled_during_detection(self):
+        """Periodically check and ensure DENIED button stays enabled during detection"""
+        try:
+            # Only check if detection is active
+            if not getattr(self, 'detection_active', False):
+                return
+            
+            # Check button state and force enable if needed
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    current_state = self.deny_button.cget('state')
+                    if current_state != 'normal':
+                        print(f"⚠️ WARNING: DENIED button was disabled during detection! State: {current_state}, forcing to NORMAL")
+                        self.deny_button.config(state=tk.NORMAL, command=self.handle_interface_deny)
+                        print(f"✅ DENIED button re-enabled - state: {self.deny_button.cget('state')}")
+                    # Verify command is still set
+                    try:
+                        current_command = str(self.deny_button.cget('command'))
+                        if 'handle_interface_deny' not in current_command:
+                            print(f"⚠️ WARNING: DENIED button command was changed! Setting it back")
+                            self.deny_button.config(command=self.handle_interface_deny)
+                        
+                        # CRITICAL: Re-bind click events periodically to ensure they work
+                        try:
+                            self.deny_button.unbind('<Button-1>')
+                            self.deny_button.unbind('<ButtonRelease-1>')
+                        except:
+                            pass
+                        self.deny_button.bind('<Button-1>', lambda e: self.handle_interface_deny())
+                        self.deny_button.bind('<ButtonRelease-1>', lambda e: self.handle_interface_deny())
+                    except:
+                        pass
+                except Exception as e:
+                    print(f"⚠️ WARNING: Error checking DENIED button state: {e}")
+            
+            # Schedule next check in 1 second (1000ms)
+            if hasattr(self, 'root') and self.root:
+                self.root.after(1000, self._ensure_denied_button_enabled_during_detection)
+        except Exception as e:
+            print(f"⚠️ WARNING: Error in _ensure_denied_button_enabled_during_detection: {e}")
+    
     def _monitor_uniform_detection_timer(self):
         """Background thread that monitors the 15-second timer for uniform detection.
         If timer expires without complete uniform, handles incomplete uniform timeout.
@@ -15387,6 +15578,19 @@ class GuardMainControl:
     def _handle_incomplete_uniform_timeout(self, student_info):
         """Handle incomplete uniform after 15-second timer expires."""
         try:
+            # CRITICAL: Check if timer was cancelled (uniform_detection_timer_start is None)
+            # This prevents showing incomplete uniform after CANCEL is clicked
+            if not hasattr(self, 'uniform_detection_timer_start') or self.uniform_detection_timer_start is None:
+                print(f"⏸️ Incomplete uniform timeout handler cancelled - timer was cleared (likely CANCEL was clicked)")
+                return
+            
+            # CRITICAL: Check if detection was stopped (detection_active is False and uniform_detection_complete is False)
+            # This indicates CANCEL was clicked and we should not show incomplete uniform
+            if (hasattr(self, 'detection_active') and not self.detection_active and
+                hasattr(self, 'uniform_detection_complete') and not self.uniform_detection_complete):
+                print(f"⏸️ Incomplete uniform timeout handler cancelled - detection was cancelled")
+                return
+            
             print(f"⛔ Handling incomplete uniform timeout for: {student_info.get('name', 'Unknown')}")
             print(f"🔍 DEBUG: student_info keys: {list(student_info.keys()) if student_info else 'None'}")
             print(f"🔍 DEBUG: student_info rfid: {student_info.get('rfid', 'NOT FOUND')}")
@@ -15921,10 +16125,20 @@ class GuardMainControl:
             # Show complete uniform popup with countdown info
             self.show_complete_uniform_popup_with_countdown(student_info)
             
-            # CRITICAL: Do NOT stop detection stream here - camera should continue working
-            # Detection will continue in the background until entry is recorded
-            # The camera will only stop after record_complete_uniform_entry() is called
-            print(f"✅ Complete uniform detected - camera continues running until entry is recorded")
+            # CRITICAL: Stop detection immediately when complete uniform is detected
+            # This prevents continuous detection logging in activity log
+            # Display camera continues running, but detection stops
+            print(f"✅ Complete uniform detected - stopping detection immediately")
+            try:
+                if hasattr(self, 'external_detection_stop_event') and self.external_detection_stop_event:
+                    self.external_detection_stop_event.set()
+                    print(f"🛑 Detection stop event set - detection will stop")
+            except Exception as e:
+                print(f"⚠️ Error stopping detection: {e}")
+            
+            # Mark detection as inactive
+            self.detection_active = False
+            print(f"✅ Detection stopped - display camera continues running")
             
             # Schedule hiding requirements section after 5 seconds
             # Requirements will only show again when a new RFID is tapped
@@ -16496,12 +16710,16 @@ class GuardMainControl:
                 # Reset GRANTED button back to DENIED
                 if hasattr(self, 'deny_button') and self.deny_button:
                     try:
+                        # Unbind click events to prevent clicks when disabled
+                        self.deny_button.unbind('<Button-1>')
+                        self.deny_button.unbind('<ButtonRelease-1>')
+                        
                         self.deny_button.config(
                             text="DENIED",
                             command=self.handle_interface_deny,
                             state=tk.DISABLED
                         )
-                        print(f"✅ GRANTED button reset to DENIED (approved violation re-entry granted)")
+                        print(f"✅ GRANTED button reset to DENIED (approved violation re-entry granted, events unbound)")
                     except Exception as e:
                         print(f"⚠️ WARNING: Could not reset GRANTED button: {e}")
                 
@@ -16926,6 +17144,36 @@ class GuardMainControl:
             # Reset all button states after processing
             self._reset_denied_button_state()
             
+            # CRITICAL: Explicitly disable all buttons to ensure they're in default state
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    # Unbind click events to prevent clicks when disabled
+                    self.deny_button.unbind('<Button-1>')
+                    self.deny_button.unbind('<ButtonRelease-1>')
+                    
+                    self.deny_button.config(
+                        text="DENIED",
+                        command=self.handle_interface_deny,
+                        state=tk.DISABLED
+                    )
+                    print(f"✅ DENIED button explicitly disabled after ACCESS GRANTED (events unbound)")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable DENIED button: {e}")
+            
+            if hasattr(self, 'approve_button') and self.approve_button:
+                try:
+                    self.approve_button.config(state=tk.DISABLED)
+                    print(f"✅ ACCESS GRANTED button explicitly disabled after ACCESS GRANTED")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable ACCESS GRANTED button: {e}")
+            
+            if hasattr(self, 'cancel_button') and self.cancel_button:
+                try:
+                    self.cancel_button.config(state=tk.DISABLED)
+                    print(f"✅ CANCEL button explicitly disabled after ACCESS GRANTED")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable CANCEL button: {e}")
+            
             # Make checkboxes read-only again
             self._make_requirement_checkboxes_editable(False)
             
@@ -17092,8 +17340,52 @@ class GuardMainControl:
                     except Exception:
                         pass
                 
+                # CRITICAL: Reset detection flags FIRST (before clearing screen)
+                # This ensures the screen clears properly and doesn't show "incomplete uniform"
+                self.detection_active = False
+                self.uniform_detection_complete = False  # Reset since entry is being cancelled
+                print(f"✅ Detection flags reset: detection_active=False, uniform_detection_complete=False")
+                
+                # Stop any running detection system
+                if hasattr(self, 'detection_system') and self.detection_system:
+                    try:
+                        self.detection_system.stop_detection()
+                        print(f"✅ Stopped detection system after cancel")
+                    except Exception as e:
+                        print(f"⚠️ Warning: Could not stop detection system: {e}")
+                
                 # Reset all button states
                 self._reset_denied_button_state()
+                
+                # CRITICAL: Explicitly disable all buttons to ensure they're in default state
+                if hasattr(self, 'deny_button') and self.deny_button:
+                    try:
+                        # Unbind click events to prevent clicks when disabled
+                        self.deny_button.unbind('<Button-1>')
+                        self.deny_button.unbind('<ButtonRelease-1>')
+                        
+                        self.deny_button.config(
+                            text="DENIED",
+                            command=self.handle_interface_deny,
+                            state=tk.DISABLED
+                        )
+                        print(f"✅ DENIED button explicitly disabled after CANCEL (events unbound)")
+                    except Exception as e:
+                        print(f"⚠️ Warning: Could not disable DENIED button: {e}")
+                
+                if hasattr(self, 'approve_button') and self.approve_button:
+                    try:
+                        self.approve_button.config(state=tk.DISABLED)
+                        print(f"✅ ACCESS GRANTED button explicitly disabled after CANCEL")
+                    except Exception as e:
+                        print(f"⚠️ Warning: Could not disable ACCESS GRANTED button: {e}")
+                
+                if hasattr(self, 'cancel_button') and self.cancel_button:
+                    try:
+                        self.cancel_button.config(state=tk.DISABLED)
+                        print(f"✅ CANCEL button explicitly disabled after CANCEL")
+                    except Exception as e:
+                        print(f"⚠️ Warning: Could not disable CANCEL button: {e}")
                 
                 # Make checkboxes read-only again
                 self._make_requirement_checkboxes_editable(False)
@@ -17102,11 +17394,64 @@ class GuardMainControl:
                 self.incomplete_student_info_for_approve = None
                 self.complete_uniform_student_info = None
                 
+                # Clear any active detection sessions
+                current_rfid = getattr(self, 'current_rfid_for_timer', None)
+                if current_rfid and hasattr(self, 'active_detection_sessions'):
+                    if current_rfid in self.active_detection_sessions:
+                        del self.active_detection_sessions[current_rfid]
+                        print(f"✅ Cleared detection session for RFID {current_rfid}")
+                
+                # Clear active session violations
+                if hasattr(self, 'active_session_violations') and self.active_session_violations:
+                    if current_rfid and current_rfid in self.active_session_violations:
+                        del self.active_session_violations[current_rfid]
+                    self.active_session_violations.clear()
+                    print(f"✅ Cleared active session violations")
+                
+                # CRITICAL: Clear uniform detection timer variables to prevent incomplete uniform timeout
+                # This stops the timer thread from triggering _handle_incomplete_uniform_timeout
+                if hasattr(self, 'uniform_detection_timer_start'):
+                    self.uniform_detection_timer_start = None
+                    print(f"✅ Cleared uniform_detection_timer_start - timer thread will stop")
+                
+                if hasattr(self, 'current_student_info_for_timer'):
+                    self.current_student_info_for_timer = None
+                    print(f"✅ Cleared current_student_info_for_timer")
+                
+                if hasattr(self, 'current_rfid_for_timer'):
+                    self.current_rfid_for_timer = None
+                    print(f"✅ Cleared current_rfid_for_timer")
+                
+                # Clear incomplete student info for retry
+                if hasattr(self, 'incomplete_student_info_for_retry'):
+                    self.incomplete_student_info_for_retry = None
+                    print(f"✅ Cleared incomplete_student_info_for_retry")
+                
                 # Hide requirements section
                 self.hide_requirements_section()
                 
-                # Clear main screen and return to standby
-                self.clear_main_screen_after_gate_action()
+                # CRITICAL: Cancel any pending main screen clear timer
+                if hasattr(self, 'main_screen_clear_timer') and self.main_screen_clear_timer is not None:
+                    try:
+                        self.root.after_cancel(self.main_screen_clear_timer)
+                        self.main_screen_clear_timer = None
+                        print(f"✅ Cancelled pending main screen clear timer")
+                    except Exception:
+                        pass
+                
+                # CRITICAL: Clear main screen IMMEDIATELY and return to standby (don't wait 10 seconds)
+                # Clear all widgets from person display frame
+                if hasattr(self, 'person_display_frame'):
+                    for widget in self.person_display_frame.winfo_children():
+                        try:
+                            widget.destroy()
+                        except Exception:
+                            pass
+                
+                # Return to standby mode immediately
+                if self.main_screen_window and self.main_screen_window.winfo_exists():
+                    self.show_standby_message()
+                    print(f"✅ Main screen cleared and returned to standby mode immediately")
                 
                 # Show info message
                 if is_complete_uniform:
@@ -17227,6 +17572,10 @@ class GuardMainControl:
     def handle_interface_deny(self):
         """Handle deny button press - toggles to GRANTED and makes checkboxes editable"""
         try:
+            # CRITICAL: This function should work at ANY time - during detection, after detection, during entry
+            # No early returns or checks that would prevent it from working
+            print(f"🔍 DENIED button clicked - detection_active: {getattr(self, 'detection_active', 'N/A')}, uniform_detection_complete: {getattr(self, 'uniform_detection_complete', 'N/A')}")
+            
             # Check if this is first click (toggle to GRANTED) or second click (already GRANTED)
             if not self.denied_button_clicked:
                 # First click - toggle to GRANTED
@@ -17417,6 +17766,32 @@ class GuardMainControl:
                     self.update_main_screen_with_person(person_info)
                     print(f"✅ Main screen updated with HOLD status for {student_info.get('name', 'Unknown')} - Student Number: {student_number}")
                 
+                # CRITICAL: Show requirements section if it was hidden (e.g., after complete uniform detection)
+                # This allows guard to uncheck items to properly record violations
+                try:
+                    if hasattr(self, 'requirements_frame') and self.requirements_frame:
+                        # Check if requirements section is currently visible
+                        try:
+                            self.requirements_frame.pack_info()
+                            # Already visible
+                            print(f"✅ Requirements section already visible")
+                        except tk.TclError:
+                            # Not visible - show it again (force_show=True to bypass uniform_detection_complete check)
+                            print(f"✅ Showing requirements section again - was hidden after complete uniform detection")
+                            if student_info:
+                                self.show_requirements_section(student_info, force_show=True)
+                            else:
+                                # Fallback: show without student info update
+                                if hasattr(self, 'requirements_spacer') and self.requirements_spacer:
+                                    try:
+                                        self.requirements_spacer.pack_forget()
+                                    except:
+                                        pass
+                                self.requirements_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=(10, 15))
+                                print(f"✅ Requirements section shown (without student info update)")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not show requirements section: {e}")
+                
                 # Keep requirements section visible (don't hide it)
                 print(f"✅ Requirements section remains visible - waiting for guard decision")
                 
@@ -17536,12 +17911,16 @@ class GuardMainControl:
                 # Reset GRANTED button back to DENIED
                 if hasattr(self, 'deny_button') and self.deny_button:
                     try:
+                        # Unbind click events to prevent clicks when disabled
+                        self.deny_button.unbind('<Button-1>')
+                        self.deny_button.unbind('<ButtonRelease-1>')
+                        
                         self.deny_button.config(
                             text="DENIED",
                             command=self.handle_interface_deny,
                             state=tk.DISABLED
                         )
-                        print(f"✅ GRANTED button reset to DENIED (approved violation re-entry granted)")
+                        print(f"✅ GRANTED button reset to DENIED (approved violation re-entry granted, events unbound)")
                     except Exception as e:
                         print(f"⚠️ WARNING: Could not reset GRANTED button: {e}")
                 
@@ -17604,8 +17983,38 @@ class GuardMainControl:
                 except Exception:
                     pass
             
-            # Reset all button states (ACCESS GRANTED and CANCEL disabled, DENIED enabled)
+            # Reset all button states (all buttons disabled - default state)
             self._reset_denied_button_state()
+            
+            # CRITICAL: Explicitly disable all buttons to ensure they're in default state
+            if hasattr(self, 'deny_button') and self.deny_button:
+                try:
+                    # Unbind click events to prevent clicks when disabled
+                    self.deny_button.unbind('<Button-1>')
+                    self.deny_button.unbind('<ButtonRelease-1>')
+                    
+                    self.deny_button.config(
+                        text="DENIED",
+                        command=self.handle_interface_deny,
+                        state=tk.DISABLED
+                    )
+                    print(f"✅ DENIED button explicitly disabled after GRANTED (events unbound)")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable DENIED button: {e}")
+            
+            if hasattr(self, 'approve_button') and self.approve_button:
+                try:
+                    self.approve_button.config(state=tk.DISABLED)
+                    print(f"✅ ACCESS GRANTED button explicitly disabled after GRANTED")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable ACCESS GRANTED button: {e}")
+            
+            if hasattr(self, 'cancel_button') and self.cancel_button:
+                try:
+                    self.cancel_button.config(state=tk.DISABLED)
+                    print(f"✅ CANCEL button explicitly disabled after GRANTED")
+                except Exception as e:
+                    print(f"⚠️ Warning: Could not disable CANCEL button: {e}")
             
             # Reset pending operations
             self.complete_uniform_student_info = None
@@ -17638,12 +18047,19 @@ class GuardMainControl:
             
             # Reset DENIED button text and command, but DISABLE it (will be enabled only when new RFID is tapped)
             if hasattr(self, 'deny_button') and self.deny_button:
+                # CRITICAL: Unbind click events to prevent clicks when disabled
+                try:
+                    self.deny_button.unbind('<Button-1>')
+                    self.deny_button.unbind('<ButtonRelease-1>')
+                except Exception:
+                    pass  # Ignore if events aren't bound
+                
                 self.deny_button.config(
                     text="DENIED",
                     command=self.handle_interface_deny,
                     state=tk.DISABLED  # Disabled - will be enabled only when new RFID is tapped
                 )
-                print(f"✅ DENIED button reset to original state (disabled - waiting for new RFID tap)")
+                print(f"✅ DENIED button reset to original state (disabled - waiting for new RFID tap, events unbound)")
             
             # Disable ACCESS GRANTED button
             if hasattr(self, 'approve_button') and self.approve_button:
@@ -18786,13 +19202,16 @@ class GuardMainControl:
                         print(f"⚠️ WARNING: Could not enable DENIED button: {e}")
             else:
                 # No pending incomplete uniform - safe to disable buttons when returning to standby
-                # CRITICAL: Disable DENIED button when returning to standby (only if no pending incomplete uniform)
+                # CRITICAL: Keep DENIED button enabled even when returning to standby
+                # Guard may need to deny/hold student at any time, even after screen clears
+                # Only disable when a NEW student taps (handled in start_external_camera_detection)
                 if hasattr(self, 'deny_button') and self.deny_button:
                     try:
-                        self.deny_button.config(state=tk.DISABLED)
-                        print(f"✅ DENIED button disabled - returned to standby (no pending incomplete uniform)")
+                        # Keep DENIED button enabled - guard can still deny/hold student
+                        self.deny_button.config(state=tk.NORMAL)
+                        print(f"✅ DENIED button remains enabled - guard can deny/hold student at any time")
                     except Exception as e:
-                        print(f"⚠️ WARNING: Could not disable DENIED button: {e}")
+                        print(f"⚠️ WARNING: Could not keep DENIED button enabled: {e}")
                 
                 # Also ensure APPROVE and CANCEL buttons are disabled
                 if hasattr(self, 'approve_button') and self.approve_button:

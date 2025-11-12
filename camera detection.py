@@ -208,45 +208,47 @@ def run_detection(model_path: str):
     cv2.destroyAllWindows()
 
 
-def run_detection_stream(model_path: str, frame_callback, stop_event=None, conf: float = 0.35, detected_callback=None):
-    """Run detection and stream annotated frames via callback, without creating a window.
-    - frame_callback(frame_bgr): called for each annotated frame
-    - detected_callback(list_of_dicts|list_of_str): optional; called each processed frame with
-      the list of detected class names (and confidences if available)
+def run_detection_on_frames(model, frame_source, stop_event=None, conf: float = 0.35, detected_callback=None):
+    """Run detection on frames from an external source (e.g., display camera).
+    - model: Pre-loaded YOLO model
+    - frame_source: Function that returns (ret, frame) tuple, or None to stop
     - stop_event: threading.Event to allow caller to stop the loop
     - conf: confidence threshold
+    - detected_callback: Called with detected classes list
+    
+    This allows detection to run on frames from display camera without opening a second camera.
     """
-    if not os.path.exists(model_path):
-        print(f"❌ Model file not found: {model_path}")
-        return
-
-    try:
-        model = YOLO(model_path)
-    except Exception as e:
-        print(f"❌ Failed to load model: {e}")
-        return
-
-    cap = open_camera()
-    if not cap:
-        print("❌ Cannot open camera.")
-        return
-
+    print(f"🔍 Starting detection on shared camera frames...")
+    
+    frame_count = 0
     try:
         while True:
+            # Check stop event first - allows immediate stopping when complete uniform detected
             if stop_event is not None and getattr(stop_event, 'is_set', lambda: False)():
+                print("🛑 Detection stopped by stop_event")
                 break
 
-            ret, frame = cap.read()
-            if not ret:
+            # Get frame from external source
+            try:
+                ret, frame = frame_source()
+                if not ret or frame is None:
+                    time.sleep(0.01)
+                    continue
+            except Exception as e:
+                print(f"⚠️ Detection: Error getting frame from source: {e}")
                 time.sleep(0.01)
                 continue
 
+            frame_count += 1
+            
+            # Run detection on frame
             try:
                 results = model(frame, conf=conf)
-            except Exception:
+            except Exception as e:
+                print(f"⚠️ Detection: YOLO inference error: {e}")
                 results = None
 
-            annotated = frame
+            # Process detections
             detected_list = []
             try:
                 if results and len(results) > 0 and hasattr(results[0], "boxes") and results[0].boxes is not None:
@@ -260,13 +262,106 @@ def run_detection_stream(model_path: str, frame_callback, stop_event=None, conf:
                         cls = int(box.cls[0].cpu().numpy())
                         name = names.get(cls, f"class_{cls}")
                         detected_list.append({"class_name": name, "confidence": bconf, "class_id": cls})
-                        cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
-                        cv2.putText(annotated, f"{name}", (int(x1), int(y1) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
             except Exception:
                 detected_list = []
 
+            # Send detected classes to callback (call even if empty to update UI)
             try:
-                frame_callback(annotated)
+                if detected_callback is not None:
+                    detected_callback(detected_list)
+                    # Debug: log when detections are found (less frequent)
+                    if frame_count % 30 == 0:
+                        if detected_list:
+                            print(f"🔍 Detection: Found {len(detected_list)} detection(s): {[d.get('class_name') for d in detected_list[:3]]}")
+                        # else:
+                        #     print(f"🔍 Detection: No detections in frame {frame_count}")
+            except Exception as e:
+                print(f"⚠️ Detection: Error in detected_callback: {e}")
+
+            # Process every 2nd frame to reduce CPU load (display camera runs at ~30 FPS)
+            time.sleep(0.033)  # Match display camera timing
+    except Exception as e:
+        print(f"❌ Detection on frames error: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        print(f"✅ Detection on frames completed (processed {frame_count} frames)")
+
+
+def run_detection_stream(model_path: str, frame_callback, stop_event=None, conf: float = 0.35, detected_callback=None):
+    """Run detection and stream annotated frames via callback, without creating a window.
+    - frame_callback(frame_bgr): called for each annotated frame (can be None for invisible detection)
+    - detected_callback(list_of_dicts|list_of_str): optional; called each processed frame with
+      the list of detected class names (and confidences if available)
+    - stop_event: threading.Event to allow caller to stop the loop
+    - conf: confidence threshold
+    
+    Note: If frame_callback is None, detection runs completely invisibly (no UI updates).
+    This allows detection to run in background while display camera shows clean video.
+    """
+    if not os.path.exists(model_path):
+        print(f"❌ Model file not found: {model_path}")
+        return
+
+    try:
+        model = YOLO(model_path)
+        print(f"✅ Detection model loaded: {model_path}")
+    except Exception as e:
+        print(f"❌ Failed to load model: {e}")
+        return
+
+    # Create separate camera instance for detection (independent from display camera)
+    # Note: On some systems, you may not be able to open the same camera twice
+    # If this fails, we'll need to share the camera feed with display camera
+    print(f"🔍 Attempting to open detection camera (separate instance)...")
+    cap = open_camera()
+    if not cap:
+        print("❌ Cannot open detection camera - camera may already be in use by display camera")
+        print("⚠️ On Raspberry Pi, you typically cannot open the same camera device twice")
+        print("⚠️ Detection will not work - need to share camera feed instead")
+        return
+    
+    print(f"✅ Detection camera opened (separate instance from display camera)")
+
+    try:
+        while True:
+            if stop_event is not None and getattr(stop_event, 'is_set', lambda: False)():
+                break
+
+            ret, frame = cap.read()
+            if not ret:
+                print("⚠️ Detection camera: Failed to read frame")
+                time.sleep(0.01)
+                continue
+
+            try:
+                results = model(frame, conf=conf)
+            except Exception as e:
+                print(f"⚠️ Detection camera: YOLO inference error: {e}")
+                results = None
+
+            # Process detections (no frame annotations needed - detection is invisible)
+            detected_list = []
+            try:
+                if results and len(results) > 0 and hasattr(results[0], "boxes") and results[0].boxes is not None:
+                    boxes = results[0].boxes
+                    names = results[0].names
+                    for box in boxes:
+                        bconf = float(box.conf[0].cpu().numpy())
+                        if bconf < conf:
+                            continue
+                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                        cls = int(box.cls[0].cpu().numpy())
+                        name = names.get(cls, f"class_{cls}")
+                        detected_list.append({"class_name": name, "confidence": bconf, "class_id": cls})
+            except Exception:
+                detected_list = []
+
+            # Only call frame_callback if provided (for visible detection)
+            # If None, detection runs completely invisibly
+            try:
+                if frame_callback is not None:
+                    frame_callback(frame)
             except Exception:
                 pass
 
@@ -274,7 +369,11 @@ def run_detection_stream(model_path: str, frame_callback, stop_event=None, conf:
             try:
                 if detected_callback is not None:
                     detected_callback(detected_list)
-            except Exception:
+                    # Debug: log when detections are found
+                    if detected_list:
+                        print(f"🔍 Detection camera: Found {len(detected_list)} detection(s): {[d.get('class_name') for d in detected_list[:3]]}")
+            except Exception as e:
+                print(f"⚠️ Detection camera: Error in detected_callback: {e}")
                 pass
 
             # modest pacing to avoid starving UI thread
